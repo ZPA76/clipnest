@@ -1,0 +1,70 @@
+{
+  "name": "clipnest",
+  "version": "1.0.1",
+  "description": "A local-first Windows clipboard history manager.",
+  "main": "src/main/main.js",
+  "author": "Codex",
+  "license": "MIT",
+  "scripts": {
+    "start": "npm run build:native && electron .",
+    "build:native": "node scripts/build-native.js",
+    "test": "node --test tests/*.test.js",
+    "test:e2e": "node scripts/e2e.js",
+    "test:startup": "node scripts/startup-test.js",
+    "build": "npm run build:native && electron-builder --win nsis portable"
+  },
+  "dependencies": {
+    "lucide": "^0.468.0"
+  },
+  "devDependencies": {
+    "electron": "43.4.0",
+    "electron-builder": "^26.0.12",
+    "playwright-core": "^1.51.1"
+  },
+  "build": {
+    "appId": "cn.clipnest.desktop",
+    "productName": "剪藏",
+    "asar": true,
+    "asarUnpack": [
+      "assets/ClipNest.Native.exe"
+    ],
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "node_modules/lucide/dist/umd/lucide.js",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "剪藏",
+      "artifactName": "ClipNest-${version}-${arch}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "ClipNest-${version}-${arch}-Portable.${ext}"
+    }
+  }
+}
