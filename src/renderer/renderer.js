@@ -1,13 +1,20 @@
 const api = window.clipApi;
+const PAGE_SIZE = 100;
 
 const state = {
   tab: 'history',
   query: '',
-  snapshot: { items: [], counts: {}, settings: {} },
+  snapshot: { items: [], offset: 0, totalAvailable: 0, counts: {}, categories: { items: [], uncategorizedCount: 0 }, settings: {} },
+  categoryId: 'all',
+  editingCategoryId: null,
+  categoryPickerItemId: null,
+  detailItemId: null,
   selectedIndex: 0,
   shortcutCandidate: 'Ctrl+Shift+V',
   recordingShortcut: false,
-  refreshTimer: null
+  refreshTimer: null,
+  refreshSequence: 0,
+  loadingMore: false
 };
 
 const titles = {
@@ -18,6 +25,9 @@ const titles = {
 
 const elements = {
   content: document.querySelector('#content'),
+  categoryPane: document.querySelector('#category-pane'),
+  categoryList: document.querySelector('#category-list'),
+  addCategory: document.querySelector('#add-category-button'),
   title: document.querySelector('#section-title'),
   subtitle: document.querySelector('#section-subtitle'),
   search: document.querySelector('#search-input'),
@@ -30,8 +40,20 @@ const elements = {
   autopasteToggle: document.querySelector('#autopaste-toggle'),
   saveSettings: document.querySelector('#save-settings-button'),
   dataFolder: document.querySelector('#data-folder-button'),
+  dataPath: document.querySelector('#data-path'),
+  storageSummary: document.querySelector('#storage-summary'),
+  appVersion: document.querySelector('#app-version'),
+  storageHealth: document.querySelector('#storage-health'),
   confirmDialog: document.querySelector('#confirm-dialog'),
   confirmMessage: document.querySelector('#confirm-message'),
+  detailDialog: document.querySelector('#detail-dialog'),
+  detailText: document.querySelector('#detail-text'),
+  detailMeta: document.querySelector('#detail-meta'),
+  categoryEditDialog: document.querySelector('#category-edit-dialog'),
+  categoryEditTitle: document.querySelector('#category-edit-title'),
+  categoryNameInput: document.querySelector('#category-name-input'),
+  categoryPickerDialog: document.querySelector('#category-picker-dialog'),
+  categoryPickerList: document.querySelector('#category-picker-list'),
   toast: document.querySelector('#toast')
 };
 
@@ -94,6 +116,9 @@ function actionGroup(item) {
       showToast(item.pinned ? '已移出常用内容' : '已加入常用内容');
     });
     actions.append(favorite);
+    if (item.pinned) {
+      actions.append(iconButton('folder-input', '移动到分类', '', () => openCategoryPicker(item)));
+    }
   }
   actions.append(iconButton('copy', '复制', '', async () => {
     try {
@@ -177,7 +202,18 @@ function fileCard(item, index) {
 
 function attachCardEvents(card, item, index) {
   card.addEventListener('click', () => selectIndex(index));
-  card.addEventListener('dblclick', () => activateItem(item));
+  card.addEventListener('dblclick', () => {
+    if (item.type === 'text') openDetail(item);
+    else activateItem(item);
+  });
+}
+
+function openDetail(item) {
+  state.detailItemId = item.id;
+  elements.detailText.textContent = item.text;
+  elements.detailMeta.textContent = `${formatTime(item.createdAt)} · ${item.text.length} 字符`;
+  elements.detailDialog.showModal();
+  refreshIcons();
 }
 
 async function activateItem(item) {
@@ -199,12 +235,12 @@ function deleteItem(item) {
   };
 }
 
-function selectIndex(index) {
+function selectIndex(index, shouldScroll = true) {
   const cards = [...elements.content.querySelectorAll('.clip-item')];
   if (!cards.length) return;
   state.selectedIndex = Math.max(0, Math.min(index, cards.length - 1));
   cards.forEach((card, cardIndex) => card.classList.toggle('selected', cardIndex === state.selectedIndex));
-  cards[state.selectedIndex].scrollIntoView({ block: 'nearest' });
+  if (shouldScroll) cards[state.selectedIndex].scrollIntoView({ block: 'nearest' });
 }
 
 function emptyState() {
@@ -220,15 +256,120 @@ function emptyState() {
   return wrapper;
 }
 
+function categoryRow(id, name, count, icon, editable = false) {
+  const row = document.createElement('div');
+  row.setAttribute('role', 'button');
+  row.tabIndex = 0;
+  row.className = `category-row ${state.categoryId === id ? 'active' : ''}`;
+  row.dataset.categoryId = id;
+  row.innerHTML = `<i data-lucide="${icon}"></i>`;
+  const label = document.createElement('span');
+  label.className = 'category-row-name';
+  label.textContent = name;
+  const suffix = document.createElement('span');
+  suffix.className = 'category-row-count';
+  suffix.textContent = count;
+  row.append(label, suffix);
+
+  if (editable) {
+    const actions = document.createElement('span');
+    actions.className = 'category-row-actions';
+    const rename = iconButton('pencil', '重命名分类', 'category-row-action', () => openCategoryEditor(id, name));
+    const remove = iconButton('trash-2', '删除分类', 'category-row-action delete', () => confirmDeleteCategory(id, name));
+    actions.append(rename, remove);
+    row.append(actions);
+  }
+  row.addEventListener('click', () => {
+    state.categoryId = id;
+    state.selectedIndex = 0;
+    refresh({ preserveScroll: false });
+  });
+  row.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      row.click();
+    }
+  });
+  return row;
+}
+
+function renderCategories() {
+  const categories = state.snapshot.categories || { items: [], uncategorizedCount: 0 };
+  const total = state.snapshot.counts?.favorites || 0;
+  elements.categoryList.replaceChildren(
+    categoryRow('all', '全部', total, 'folders'),
+    categoryRow('uncategorized', '未分类', categories.uncategorizedCount || 0, 'folder')
+  );
+  for (const category of categories.items || []) {
+    elements.categoryList.append(categoryRow(category.id, category.name, category.count || 0, 'folder-closed', true));
+  }
+}
+
+function openCategoryEditor(id = null, name = '') {
+  state.editingCategoryId = id;
+  elements.categoryEditTitle.textContent = id ? '重命名分类' : '新建分类';
+  elements.categoryNameInput.value = name;
+  elements.categoryEditDialog.showModal();
+  setTimeout(() => elements.categoryNameInput.focus(), 20);
+  refreshIcons();
+}
+
+function confirmDeleteCategory(id, name) {
+  elements.confirmMessage.textContent = `删除分类“${name}”后，其中的内容会移到“未分类”，内容本身不会被删除。`;
+  elements.confirmDialog.showModal();
+  document.querySelector('#confirm-action').onclick = async () => {
+    try {
+      await api.deleteCategory(id);
+      if (state.categoryId === id) state.categoryId = 'uncategorized';
+      elements.confirmDialog.close();
+      showToast('分类已删除，内容已移到未分类');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  };
+}
+
+function openCategoryPicker(item) {
+  state.categoryPickerItemId = item.id;
+  const categories = state.snapshot.categories?.items || [];
+  elements.categoryPickerList.replaceChildren();
+  const options = [{ id: null, name: '未分类' }, ...categories];
+  for (const category of options) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `category-picker-option ${(item.categoryId || null) === category.id ? 'active' : ''}`;
+    button.innerHTML = '<i data-lucide="folder"></i>';
+    const name = document.createElement('span');
+    name.textContent = category.name;
+    button.append(name);
+    if ((item.categoryId || null) === category.id) button.insertAdjacentHTML('beforeend', '<i class="check" data-lucide="check"></i>');
+    button.addEventListener('click', async () => {
+      try {
+        await api.setItemCategory(item.id, category.id);
+        elements.categoryPickerDialog.close();
+        await refresh();
+        showToast(`已移动到${category.name}`);
+      } catch (error) {
+        showToast(error.message, true);
+      }
+    });
+    elements.categoryPickerList.append(button);
+  }
+  elements.categoryPickerDialog.showModal();
+  refreshIcons();
+}
+
 async function render() {
-  const { items, counts, settings } = state.snapshot;
+  const { items, totalAvailable, counts, settings } = state.snapshot;
   elements.title.textContent = titles[state.tab][0];
-  elements.subtitle.textContent = `${items.length} 项`;
+  elements.subtitle.textContent = `${totalAvailable ?? items.length} 项`;
   elements.shortcutChip.textContent = settings.shortcut ? settings.shortcut.replaceAll('+', ' + ') : '';
   document.querySelector('#history-count').textContent = counts.history || 0;
   document.querySelector('#favorites-count').textContent = counts.favorites || 0;
   document.querySelector('#nontext-count').textContent = counts.nontext || 0;
   document.querySelectorAll('.module').forEach((button) => button.classList.toggle('active', button.dataset.tab === state.tab));
+  elements.categoryPane.hidden = state.tab !== 'favorites';
+  if (state.tab === 'favorites') renderCategories();
 
   elements.content.replaceChildren();
   elements.content.classList.toggle('image-grid', state.tab === 'nontext' && items.some((item) => item.type === 'image'));
@@ -241,14 +382,59 @@ async function render() {
       return textCard(item, index);
     }));
     elements.content.append(...cards);
-    selectIndex(Math.min(state.selectedIndex, items.length - 1));
+    selectIndex(Math.min(state.selectedIndex, items.length - 1), false);
   }
   refreshIcons();
 }
 
-async function refresh() {
-  state.snapshot = await api.getState(state.tab, state.query);
-  await render();
+async function refresh(options = {}) {
+  const preserveScroll = options.preserveScroll !== false;
+  const previousScrollTop = preserveScroll ? elements.content.scrollTop : 0;
+  const sequence = ++state.refreshSequence;
+  try {
+    const snapshot = await api.getState(state.tab, state.query, {
+      offset: 0,
+      limit: PAGE_SIZE,
+      categoryId: state.tab === 'favorites' ? state.categoryId : 'all'
+    });
+    if (sequence !== state.refreshSequence) return;
+    state.snapshot = snapshot;
+    await render();
+    if (sequence !== state.refreshSequence) return;
+    if (preserveScroll) elements.content.scrollTop = previousScrollTop;
+  } catch (error) {
+    showToast(`读取记录失败：${error.message}`, true);
+  } finally {
+    state.loadingMore = false;
+  }
+}
+
+async function loadMore() {
+  if (state.loadingMore || state.snapshot.items.length >= state.snapshot.totalAvailable) return;
+  state.loadingMore = true;
+  try {
+    const offset = state.snapshot.items.length;
+    const next = await api.getState(state.tab, state.query, {
+      offset,
+      limit: PAGE_SIZE,
+      categoryId: state.tab === 'favorites' ? state.categoryId : 'all'
+    });
+    if (!next.items.length) return;
+    const cards = await Promise.all(next.items.map((item, pageIndex) => {
+      const index = offset + pageIndex;
+      if (item.type === 'image') return imageCard(item, index);
+      if (item.type === 'files') return fileCard(item, index);
+      return textCard(item, index);
+    }));
+    state.snapshot.items.push(...next.items);
+    state.snapshot.totalAvailable = next.totalAvailable;
+    elements.content.append(...cards);
+    refreshIcons();
+  } catch (error) {
+    showToast(`加载更多记录失败：${error.message}`, true);
+  } finally {
+    state.loadingMore = false;
+  }
 }
 
 function scheduleRefresh() {
@@ -264,14 +450,30 @@ function showToast(message, isError = false) {
   showToast.timer = setTimeout(() => elements.toast.classList.remove('show'), 1800);
 }
 
-function openSettings() {
+async function openSettings() {
   const settings = state.snapshot.settings;
-  state.shortcutCandidate = settings.shortcut;
-  elements.shortcutInput.textContent = settings.shortcut.replaceAll('+', ' + ');
+  state.shortcutCandidate = settings.shortcut || 'Ctrl+Shift+V';
+  elements.shortcutInput.textContent = state.shortcutCandidate.replaceAll('+', ' + ');
   elements.startupToggle.checked = settings.launchAtStartup;
   elements.autopasteToggle.checked = settings.autoPaste;
   elements.settingsDialog.showModal();
   refreshIcons();
+  try {
+    const info = await api.getAppInfo();
+    const storage = info.storage || {};
+    const totalBytes = Number(storage.dataBytes || 0) + Number(storage.imageBytes || 0);
+    elements.dataPath.textContent = info.userDataPath || storage.dataFile || '无法读取数据目录';
+    elements.storageSummary.textContent = `${storage.itemCount || 0} 条记录 · ${formatBytes(totalBytes) || '0 B'} · 日志与备份保存在同一目录`;
+    elements.appVersion.textContent = `ClipNest v${info.version}`;
+    const diagnostics = storage.diagnostics || {};
+    const needsAttention = Boolean(diagnostics.lastSaveError);
+    elements.storageHealth.textContent = needsAttention ? '存储需要检查' : '运行正常';
+    elements.storageHealth.classList.toggle('warning', needsAttention);
+  } catch (error) {
+    elements.storageSummary.textContent = `读取软件信息失败：${error.message}`;
+    elements.storageHealth.textContent = '信息不可用';
+    elements.storageHealth.classList.add('warning');
+  }
 }
 
 function shortcutFromEvent(event) {
@@ -293,8 +495,9 @@ function shortcutFromEvent(event) {
 document.querySelectorAll('.module').forEach((button) => {
   button.addEventListener('click', () => {
     state.tab = button.dataset.tab;
+    if (state.tab !== 'favorites') state.categoryId = 'all';
     state.selectedIndex = 0;
-    refresh();
+    refresh({ preserveScroll: false });
   });
 });
 
@@ -304,6 +507,12 @@ elements.search.addEventListener('input', () => {
   scheduleRefresh();
 });
 
+elements.content.addEventListener('scroll', () => {
+  const nearBottom = elements.content.scrollTop + elements.content.clientHeight >= elements.content.scrollHeight - 240;
+  if (!nearBottom || state.loadingMore || state.snapshot.items.length >= state.snapshot.totalAvailable) return;
+  loadMore();
+});
+
 elements.clear.addEventListener('click', () => {
   const count = state.snapshot.items.length;
   if (!count) return showToast('当前模块没有可清空的内容');
@@ -311,13 +520,16 @@ elements.clear.addEventListener('click', () => {
   elements.confirmMessage.textContent = `将${action}当前模块中的 ${count} 条记录。`;
   elements.confirmDialog.showModal();
   document.querySelector('#confirm-action').onclick = async () => {
-    const removed = await api.clearTab(state.tab);
+    const removed = await api.clearTab(state.tab, {
+      categoryId: state.tab === 'favorites' ? state.categoryId : 'all'
+    });
     elements.confirmDialog.close();
     showToast(`已处理 ${removed} 条记录`);
   };
 });
 
 elements.settingsButton.addEventListener('click', openSettings);
+elements.addCategory.addEventListener('click', () => openCategoryEditor());
 elements.dataFolder.addEventListener('click', () => api.openDataFolder());
 elements.shortcutInput.addEventListener('click', () => {
   state.recordingShortcut = true;
@@ -337,6 +549,42 @@ elements.saveSettings.addEventListener('click', async () => {
   await refresh();
 });
 
+document.querySelector('#save-category-button').addEventListener('click', async () => {
+  const name = elements.categoryNameInput.value.trim();
+  const editingCategoryId = state.editingCategoryId;
+  try {
+    if (editingCategoryId) await api.renameCategory(editingCategoryId, name);
+    else await api.createCategory(name);
+    elements.categoryEditDialog.close();
+    await refresh();
+    showToast(editingCategoryId ? '分类已重命名' : '分类已创建');
+  } catch (error) {
+    showToast(error.message, true);
+  }
+});
+
+elements.categoryNameInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    document.querySelector('#save-category-button').click();
+  }
+});
+
+document.querySelector('#close-detail-button').addEventListener('click', () => elements.detailDialog.close());
+document.querySelector('#detail-copy-button').addEventListener('click', async () => {
+  try {
+    await api.copyItem(state.detailItemId);
+    showToast('已复制到剪贴板');
+  } catch (error) {
+    showToast(error.message, true);
+  }
+});
+document.querySelector('#detail-paste-button').addEventListener('click', async () => {
+  const item = state.snapshot.items.find((candidate) => candidate.id === state.detailItemId);
+  if (item) await activateItem(item);
+});
+document.querySelector('#close-category-picker').addEventListener('click', () => elements.categoryPickerDialog.close());
+
 document.addEventListener('keydown', (event) => {
   if (state.recordingShortcut) {
     event.preventDefault();
@@ -354,14 +602,17 @@ document.addEventListener('keydown', (event) => {
   }
 
   if (event.key === 'Escape') {
-    if (elements.settingsDialog.open || elements.confirmDialog.open) return;
+    if (elements.settingsDialog.open || elements.confirmDialog.open || elements.detailDialog.open
+      || elements.categoryEditDialog.open || elements.categoryPickerDialog.open) return;
     api.hide();
   }
   if (event.ctrlKey && event.key.toLowerCase() === 'f') {
     event.preventDefault();
     elements.search.focus();
   }
-  if (elements.settingsDialog.open || elements.confirmDialog.open || document.activeElement === elements.search) return;
+  if (elements.settingsDialog.open || elements.confirmDialog.open || elements.detailDialog.open
+    || elements.categoryEditDialog.open || elements.categoryPickerDialog.open
+    || document.activeElement === elements.search) return;
   if (event.key === 'ArrowDown') {
     event.preventDefault();
     selectIndex(state.selectedIndex + 1);
@@ -390,4 +641,10 @@ api.onWindowShown(() => {
   setTimeout(() => document.body.focus(), 20);
 });
 
-refresh().then(refreshIcons);
+window.addEventListener('error', (event) => showToast(`界面错误：${event.message}`, true));
+window.addEventListener('unhandledrejection', (event) => {
+  const message = event.reason?.message || String(event.reason || '未知错误');
+  showToast(`操作失败：${message}`, true);
+});
+
+refresh({ preserveScroll: false }).then(refreshIcons);

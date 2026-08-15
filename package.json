@@ -1,6 +1,6 @@
 {
   "name": "clipnest",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "description": "A local-first Windows clipboard history manager.",
   "main": "src/main/main.js",
   "author": "Codex",
@@ -10,6 +10,7 @@
     "build:native": "node scripts/build-native.js",
     "test": "node --test tests/*.test.js",
     "test:e2e": "node scripts/e2e.js",
+    "test:stress": "node scripts/stress-test.js",
     "test:startup": "node scripts/startup-test.js",
     "build": "npm run build:native && electron-builder --win nsis portable"
   },

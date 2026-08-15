@@ -11,10 +11,12 @@ const {
   ipcMain,
   Menu,
   nativeImage,
+  screen,
   shell,
   Tray
 } = require('electron');
-const { ClipboardStore } = require('./store');
+const { ClipboardStore, isLikelyCorruptedText } = require('./store');
+const { AppLogger } = require('./logger');
 
 const isTestMode = process.argv.includes('--test-mode');
 const customUserData = process.env.CLIPNEST_USER_DATA;
@@ -26,17 +28,21 @@ let store = null;
 let pollTimer = null;
 let isQuitting = false;
 let lastObservedHash = '';
+let pendingClipboard = null;
 let captureSuspendedUntil = 0;
+let internalClipboardWrite = null;
 let registeredShortcut = '';
 let previousForegroundHandle = '0';
 let trayIconInfo = { loaded: false, width: 0, height: 0 };
+let logger = null;
+let handlingFatalError = false;
 
 const gotSingleInstanceLock = isTestMode || app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', () => showWindow());
-  app.whenReady().then(bootstrap);
+  app.whenReady().then(bootstrap).catch(handleFatalError);
 }
 
 function hashClipboard(kind, value) {
@@ -44,6 +50,10 @@ function hashClipboard(kind, value) {
   hash.update(kind);
   hash.update(value);
   return hash.digest('hex');
+}
+
+function normalizeClipboardText(value) {
+  return String(value || '').replace(/\r\n/g, '\n');
 }
 
 function makeTrayIcon() {
@@ -62,8 +72,16 @@ function makeTrayIcon() {
 }
 
 async function bootstrap() {
-  store = new ClipboardStore(app.getPath('userData'));
+  logger = new AppLogger(app.getPath('userData'));
+  logger.info('app-start', { version: app.getVersion(), recoveredLaunch: process.argv.includes('--recovered') });
+  store = new ClipboardStore(app.getPath('userData'), {
+    onError: (error, details) => logger.error('store-error', error, details)
+  });
   store.init();
+  const storage = store.storageInfo();
+  if (storage.diagnostics.removedInvalidItems || storage.diagnostics.recoveredFromBackup) {
+    logger.info('store-recovery', storage.diagnostics);
+  }
 
   createWindow();
   createTray();
@@ -81,6 +99,7 @@ function createWindow() {
     height: 700,
     minWidth: 760,
     minHeight: 520,
+    center: true,
     show: false,
     icon: path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
     backgroundColor: '#eef2f3',
@@ -101,6 +120,18 @@ function createWindow() {
   });
 
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    logger?.error('renderer-process-gone', new Error(details.reason), details);
+    if (isQuitting || details.reason === 'clean-exit') return;
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload();
+    }, 600);
+  });
+  mainWindow.webContents.on('unresponsive', () => logger?.info('renderer-unresponsive'));
+  mainWindow.webContents.on('responsive', () => logger?.info('renderer-responsive'));
+  mainWindow.webContents.on('preload-error', (_event, preloadPath, error) => {
+    logger?.error('preload-error', error, { preloadPath });
+  });
   mainWindow.on('close', (event) => {
     if (!isQuitting && store.getSettings().closeToTray) {
       event.preventDefault();
@@ -145,9 +176,24 @@ async function showWindow() {
     }
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
+  ensureWindowVisible();
   mainWindow.show();
   mainWindow.focus();
   mainWindow.webContents.send('window-shown');
+}
+
+function ensureWindowVisible() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const bounds = mainWindow.getBounds();
+  const workArea = screen.getDisplayMatching(bounds).workArea;
+  const width = Math.min(bounds.width, workArea.width);
+  const height = Math.min(bounds.height, workArea.height);
+  const x = Math.min(Math.max(bounds.x, workArea.x), workArea.x + workArea.width - width);
+  const y = Math.min(Math.max(bounds.y, workArea.y), workArea.y + workArea.height - height);
+  if (x !== bounds.x || y !== bounds.y || width !== bounds.width || height !== bounds.height) {
+    mainWindow.setBounds({ x, y, width, height });
+    logger?.info('window-bounds-repaired', { from: bounds, to: { x, y, width, height } });
+  }
 }
 
 function broadcastDataChanged() {
@@ -156,7 +202,7 @@ function broadcastDataChanged() {
 
 function startClipboardMonitor() {
   inspectClipboard();
-  pollTimer = setInterval(inspectClipboard, 450);
+  pollTimer = setInterval(inspectClipboard, 250);
 }
 
 function inspectClipboard() {
@@ -164,15 +210,14 @@ function inspectClipboard() {
 
   try {
     const formats = clipboard.availableFormats('clipboard');
+    if (!formats.length) {
+      pendingClipboard = null;
+      return;
+    }
     const filePaths = extractFilePaths(formats);
     if (filePaths.length) {
       const fingerprint = hashClipboard('files', filePaths.join('\0'));
-      if (fingerprint !== lastObservedHash) {
-        lastObservedHash = fingerprint;
-        store.addFiles(filePaths, { formats });
-        broadcastDataChanged();
-      }
-      return;
+      return stageClipboardCandidate({ kind: 'files', fingerprint, formats, filePaths });
     }
 
     const image = clipboard.readImage('clipboard');
@@ -180,29 +225,71 @@ function inspectClipboard() {
     if (hasImageFormat && !image.isEmpty()) {
       const png = image.toPNG();
       const fingerprint = hashClipboard('image', png);
-      if (fingerprint !== lastObservedHash) {
-        lastObservedHash = fingerprint;
-        const size = image.getSize();
-        const previewWidth = Math.min(420, Math.max(1, size.width));
-        const thumb = image.resize({ width: previewWidth, quality: 'good' }).toPNG();
-        store.addImage(png, thumb, { ...size, formats });
-        broadcastDataChanged();
-      }
-      return;
+      const size = image.getSize();
+      const previewWidth = Math.min(420, Math.max(1, size.width));
+      const thumb = image.resize({ width: previewWidth, quality: 'good' }).toPNG();
+      return stageClipboardCandidate({ kind: 'image', fingerprint, formats, png, thumb, size });
     }
 
-    const text = clipboard.readText('clipboard');
+    const hasPlainText = formats.some((format) => /^text\/plain(?:$|;)/i.test(format) || /unicode.*text/i.test(format));
+    if (!hasPlainText) {
+      pendingClipboard = null;
+      return;
+    }
+    const text = normalizeClipboardText(clipboard.readText('clipboard'));
     if (text && text.trim()) {
       const fingerprint = hashClipboard('text', text);
-      if (fingerprint !== lastObservedHash) {
-        lastObservedHash = fingerprint;
-        store.addText(text, { formats });
-        broadcastDataChanged();
-      }
+      return stageClipboardCandidate({ kind: 'text', fingerprint, formats, text });
     }
+    pendingClipboard = null;
   } catch (error) {
-    console.error('Clipboard inspection failed:', error);
+    logger?.error('clipboard-inspection-failed', error);
   }
+}
+
+function stageClipboardCandidate(candidate) {
+  if (internalClipboardWrite) {
+    const sameInternalContent = candidate.kind === internalClipboardWrite.kind
+      && candidate.fingerprint === internalClipboardWrite.fingerprint;
+    if (sameInternalContent) {
+      lastObservedHash = candidate.fingerprint;
+      pendingClipboard = null;
+      return;
+    }
+    const stillSettling = Date.now() < internalClipboardWrite.settleUntil;
+    if (stillSettling && candidate.kind === 'text'
+      && isLikelyCorruptedText(candidate.text, candidate.formats)) {
+      pendingClipboard = null;
+      logger?.info('internal-clipboard-transient-rejected', { formats: candidate.formats });
+      return;
+    }
+    internalClipboardWrite = null;
+  }
+
+  if (candidate.fingerprint === lastObservedHash) {
+    pendingClipboard = null;
+    return;
+  }
+  const formatKey = [...candidate.formats].sort().join('|');
+  const signature = `${candidate.kind}:${candidate.fingerprint}:${formatKey}`;
+  if (!pendingClipboard || pendingClipboard.signature !== signature) {
+    pendingClipboard = { signature, observations: 1, candidate };
+    return;
+  }
+  pendingClipboard.observations += 1;
+  pendingClipboard.candidate = candidate;
+  if (pendingClipboard.observations < 2) return;
+
+  let inserted = null;
+  if (candidate.kind === 'text') inserted = store.addText(candidate.text, { formats: candidate.formats });
+  if (candidate.kind === 'files') inserted = store.addFiles(candidate.filePaths, { formats: candidate.formats });
+  if (candidate.kind === 'image') {
+    inserted = store.addImage(candidate.png, candidate.thumb, { ...candidate.size, formats: candidate.formats });
+  }
+  lastObservedHash = candidate.fingerprint;
+  pendingClipboard = null;
+  if (inserted) broadcastDataChanged();
+  else logger?.info('clipboard-candidate-rejected', { kind: candidate.kind, formats: candidate.formats });
 }
 
 function extractFilePaths(formats) {
@@ -229,12 +316,16 @@ function extractFilePaths(formats) {
   return [];
 }
 
-function writeItemToClipboard(item) {
-  captureSuspendedUntil = Date.now() + 1600;
+async function writeItemToClipboard(item) {
+  captureSuspendedUntil = Date.now() + 3000;
+  pendingClipboard = null;
   if (item.type === 'text') {
-    clipboard.writeText(item.text);
-    lastObservedHash = hashClipboard('text', item.text);
-    return Promise.resolve();
+    const text = normalizeClipboardText(item.text);
+    const fingerprint = hashClipboard('text', text);
+    internalClipboardWrite = { kind: 'text', fingerprint, settleUntil: Date.now() + 8000 };
+    await writeUnicodeText(text);
+    lastObservedHash = fingerprint;
+    return;
   }
   if (item.type === 'image') {
     const imagePath = store.resolveImage(item, false);
@@ -243,10 +334,12 @@ function writeItemToClipboard(item) {
     const png = image.toPNG();
     clipboard.writeImage(image);
     lastObservedHash = hashClipboard('image', png);
-    return Promise.resolve();
+    internalClipboardWrite = { kind: 'image', fingerprint: lastObservedHash, settleUntil: Date.now() + 8000 };
+    return;
   }
   if (item.type === 'files') {
     lastObservedHash = hashClipboard('files', item.files.join('\0'));
+    internalClipboardWrite = { kind: 'files', fingerprint: lastObservedHash, settleUntil: Date.now() + 8000 };
     return setFileClipboard(item.files);
   }
   return Promise.reject(new Error('不支持的剪贴板类型'));
@@ -277,7 +370,7 @@ function nativeHelperPath() {
   return path.join(__dirname, '..', '..', 'assets', 'ClipNest.Native.exe');
 }
 
-function runNativeHelper(args) {
+function runNativeHelper(args, input = '') {
   return new Promise((resolve, reject) => {
     const child = spawn(nativeHelperPath(), args, { windowsHide: true });
     let stdout = '';
@@ -291,7 +384,37 @@ function runNativeHelper(args) {
       if (code === 0) resolve(stdout.trim());
       else reject(new Error(stderr.trim() || `Native helper exited with ${code}`));
     });
+    child.stdin.end(input, 'utf8');
   });
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function writeUnicodeText(text) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      if (attempt === 1) clipboard.writeText(text);
+      else await runNativeHelper(['set-text'], text);
+      await delay(60 + attempt * 50);
+      const roundTrip = normalizeClipboardText(clipboard.readText('clipboard'));
+      if (roundTrip === text) return;
+      lastError = new Error('写入剪贴板后的文本校验不一致');
+      logger?.info('clipboard-text-roundtrip-mismatch', {
+        attempt: attempt + 1,
+        expectedLength: text.length,
+        actualLength: roundTrip.length
+      });
+    } catch (error) {
+      lastError = error;
+      logger?.error('clipboard-text-write-failed', error, { attempt: attempt + 1 });
+    }
+    await delay(120 * (attempt + 1));
+  }
+  internalClipboardWrite = null;
+  throw lastError || new Error('无法写入系统剪贴板');
 }
 
 async function getForegroundWindowHandle() {
@@ -361,7 +484,7 @@ function imageDataUrl(item) {
 }
 
 function setupIpc() {
-  ipcMain.handle('state:get', (_event, { tab, query } = {}) => store.snapshot(tab, query));
+  ipcMain.handle('state:get', (_event, { tab, query, options } = {}) => store.snapshot(tab, query, options));
   ipcMain.handle('image:get-preview', (_event, id) => imageDataUrl(store.getItem(id)));
   ipcMain.handle('item:favorite', (_event, id) => {
     const item = store.toggleFavorite(id);
@@ -373,10 +496,30 @@ function setupIpc() {
     broadcastDataChanged();
     return deleted;
   });
-  ipcMain.handle('tab:clear', (_event, tab) => {
-    const count = store.clearTab(tab);
+  ipcMain.handle('tab:clear', (_event, { tab, options } = {}) => {
+    const count = store.clearTab(tab, options);
     broadcastDataChanged();
     return count;
+  });
+  ipcMain.handle('category:create', (_event, name) => {
+    const category = store.createCategory(name);
+    broadcastDataChanged();
+    return category;
+  });
+  ipcMain.handle('category:rename', (_event, { id, name } = {}) => {
+    const category = store.renameCategory(id, name);
+    broadcastDataChanged();
+    return category;
+  });
+  ipcMain.handle('category:delete', (_event, id) => {
+    const deleted = store.deleteCategory(id);
+    broadcastDataChanged();
+    return deleted;
+  });
+  ipcMain.handle('item:set-category', (_event, { id, categoryId } = {}) => {
+    const item = store.setFavoriteCategory(id, categoryId);
+    broadcastDataChanged();
+    return item;
   });
   ipcMain.handle('item:copy', async (_event, id) => {
     const item = store.getItem(id);
@@ -421,15 +564,41 @@ function setupIpc() {
     version: app.getVersion(),
     packaged: app.isPackaged,
     trayReady: Boolean(tray && !tray.isDestroyed()),
-    trayIcon: { ...trayIconInfo }
+    trayIcon: { ...trayIconInfo },
+    userDataPath: app.getPath('userData'),
+    logPath: logger?.logFile || '',
+    storage: store.storageInfo()
   }));
 }
+
+function handleFatalError(error) {
+  if (handlingFatalError) return;
+  handlingFatalError = true;
+  logger?.error('main-process-fatal', error);
+  try {
+    if (store) store.close();
+  } catch (_storeError) {}
+  if (!isTestMode && app.isReady() && !process.argv.includes('--recovered')) {
+    app.relaunch({ args: [...process.argv.slice(1), '--recovered'] });
+  }
+  app.exit(1);
+}
+
+process.on('uncaughtException', handleFatalError);
+process.on('unhandledRejection', (reason) => {
+  logger?.error('unhandled-rejection', reason instanceof Error ? reason : new Error(String(reason)));
+});
+
+app.on('child-process-gone', (_event, details) => {
+  if (details.reason !== 'clean-exit') logger?.error('child-process-gone', new Error(details.reason), details);
+});
 
 app.on('before-quit', () => {
   isQuitting = true;
   clearInterval(pollTimer);
   globalShortcut.unregisterAll();
   if (store) store.close();
+  logger?.info('app-stop');
 });
 
 app.on('activate', showWindow);

@@ -1,6 +1,8 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 internal static class ClipNestNative
 {
@@ -47,6 +49,15 @@ internal static class ClipNestNative
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && string.Equals(args[0], "set-text", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.InputEncoding = new UTF8Encoding(false);
+            string text = Console.In.ReadToEnd();
+            if (string.IsNullOrEmpty(text)) Clipboard.Clear();
+            else Clipboard.SetText(text, TextDataFormat.UnicodeText);
+            return 0;
+        }
+
         if (args.Length == 1 && string.Equals(args[0], "foreground", StringComparison.OrdinalIgnoreCase))
         {
             Console.Write(GetForegroundWindow().ToInt64());

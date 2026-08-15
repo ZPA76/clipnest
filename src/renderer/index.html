@@ -51,7 +51,18 @@
           </div>
         </header>
 
-        <div id="content" class="content-list" aria-live="polite"></div>
+        <div class="workspace-body">
+          <aside id="category-pane" class="category-pane" hidden aria-label="常用内容分类">
+            <div class="category-pane-header">
+              <strong>分类</strong>
+              <button id="add-category-button" class="mini-icon-button" type="button" title="新建分类">
+                <i data-lucide="folder-plus"></i>
+              </button>
+            </div>
+            <div id="category-list" class="category-list"></div>
+          </aside>
+          <div id="content" class="content-list" aria-live="polite"></div>
+        </div>
       </section>
     </main>
 
@@ -71,18 +82,80 @@
           <label class="switch"><input id="startup-toggle" type="checkbox"><span></span></label>
         </div>
         <div class="setting-row">
-          <div><label for="autopaste-toggle">选择后自动粘贴</label><p>双击或按 Enter 后粘贴到上一个窗口</p></div>
+          <div><label for="autopaste-toggle">选择后自动粘贴</label><p>点击粘贴按钮或按 Enter 后粘贴到上一个窗口</p></div>
           <label class="switch"><input id="autopaste-toggle" type="checkbox"><span></span></label>
         </div>
 
+        <div class="settings-section-title">存储与软件</div>
+        <div class="setting-row setting-info-row">
+          <div class="setting-copy">
+            <label>数据存储目录</label>
+            <code id="data-path">正在读取...</code>
+            <p id="storage-summary">正在统计本地数据...</p>
+          </div>
+          <button id="data-folder-button" class="icon-button" type="button" title="打开数据目录">
+            <i data-lucide="folder-open"></i>
+          </button>
+        </div>
+        <div class="setting-row setting-info-row">
+          <div class="setting-copy">
+            <label>软件信息</label>
+            <p><span id="app-version">ClipNest</span> · 本地存储 · 自动备份恢复</p>
+          </div>
+          <span id="storage-health" class="status-badge">运行正常</span>
+        </div>
+
         <div class="dialog-footer">
-          <button id="data-folder-button" class="text-button secondary" type="button"><i data-lucide="folder-open"></i>数据目录</button>
+          <span></span>
           <div>
             <button class="text-button secondary" value="cancel" type="submit">取消</button>
             <button id="save-settings-button" class="text-button primary" type="button">保存</button>
           </div>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="detail-dialog" class="detail-dialog">
+      <div class="dialog-header">
+        <div><h2>完整内容</h2><p id="detail-meta"></p></div>
+        <button id="close-detail-button" class="icon-button" type="button" title="关闭"><i data-lucide="x"></i></button>
+      </div>
+      <pre id="detail-text"></pre>
+      <div class="dialog-footer">
+        <span></span>
+        <div>
+          <button id="detail-copy-button" class="text-button secondary" type="button"><i data-lucide="copy"></i>复制</button>
+          <button id="detail-paste-button" class="text-button primary" type="button"><i data-lucide="clipboard-paste"></i>粘贴</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="category-edit-dialog" class="category-edit-dialog">
+      <form method="dialog" id="category-edit-form">
+        <div class="dialog-header">
+          <div><h2 id="category-edit-title">新建分类</h2><p>用于整理常用内容</p></div>
+          <button class="icon-button" value="cancel" type="submit" title="关闭"><i data-lucide="x"></i></button>
+        </div>
+        <label class="dialog-field" for="category-name-input">
+          <span>分类名称</span>
+          <input id="category-name-input" maxlength="40" autocomplete="off">
+        </label>
+        <div class="dialog-footer">
+          <span></span>
+          <div>
+            <button class="text-button secondary" value="cancel" type="submit">取消</button>
+            <button id="save-category-button" class="text-button primary" type="button">保存</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="category-picker-dialog" class="category-picker-dialog">
+      <div class="dialog-header">
+        <div><h2>移动到分类</h2><p>选择常用内容所属的文件夹</p></div>
+        <button id="close-category-picker" class="icon-button" type="button" title="关闭"><i data-lucide="x"></i></button>
+      </div>
+      <div id="category-picker-list" class="category-picker-list"></div>
     </dialog>
 
     <dialog id="confirm-dialog" class="confirm-dialog">

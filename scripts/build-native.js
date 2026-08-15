@@ -22,6 +22,7 @@ const result = spawnSync(compiler, [
   '/nologo',
   '/target:exe',
   '/optimize+',
+  '/reference:System.Windows.Forms.dll',
   `/out:${output}`,
   source
 ], { stdio: 'inherit' });

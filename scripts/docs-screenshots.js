@@ -42,7 +42,19 @@ const { _electron: electron } = require('playwright-core');
     await page.setViewportSize({ width: 1040, height: 700 });
     await page.screenshot({ path: path.join(outputDir, 'history.png') });
 
+    await page.locator('.text-item').filter({ hasText: '会议时间' }).dblclick();
+    await page.locator('#detail-dialog').waitFor({ state: 'visible' });
+    await page.screenshot({ path: path.join(outputDir, 'history-detail.png') });
+    await page.locator('#close-detail-button').click();
+
     await page.locator('[data-tab="favorites"]').click();
+    await page.locator('#add-category-button').click();
+    await page.locator('#category-name-input').fill('固定回复');
+    await page.locator('#save-category-button').click();
+    const favorite = page.locator('.text-item').filter({ hasText: '感谢您的反馈' });
+    await favorite.getByRole('button', { name: '移动到分类' }).click();
+    await page.locator('.category-picker-option').filter({ hasText: '固定回复' }).click();
+    await page.locator('.category-row').filter({ hasText: '固定回复' }).click();
     await page.screenshot({ path: path.join(outputDir, 'favorites.png') });
 
     const iconData = fs.readFileSync(path.join(projectRoot, 'assets', 'icon.png')).toString('base64');
